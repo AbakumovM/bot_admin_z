@@ -7,6 +7,7 @@ from src.apps.antifraud.controllers.telegram.handlers import (
     callback_noop,
     cmd_antifraud_check,
 )
+from src.infrastructure.zevsgate.client import BlockResult
 
 # dishka's @inject strips FromDishka-annotated params from the wrapped
 # signature and resolves them from a container instead — for a unit test we
@@ -79,7 +80,7 @@ async def test_callback_block_user_success() -> None:
 
     with patch(
         "src.apps.antifraud.controllers.telegram.handlers.block_user",
-        AsyncMock(return_value=True),
+        AsyncMock(return_value=BlockResult(applied_in_panel=True)),
     ) as block_mock:
         await _callback_block_user(callback, raw_client, zevsgate_client)
 
@@ -99,7 +100,7 @@ async def test_callback_block_user_failure_does_not_drop_connections() -> None:
 
     with patch(
         "src.apps.antifraud.controllers.telegram.handlers.block_user",
-        AsyncMock(return_value=False),
+        AsyncMock(return_value=None),
     ):
         await _callback_block_user(callback, raw_client, zevsgate_client)
 
@@ -117,7 +118,7 @@ async def test_callback_block_user_parses_remnawave_id() -> None:
 
     with patch(
         "src.apps.antifraud.controllers.telegram.handlers.block_user",
-        AsyncMock(return_value=True),
+        AsyncMock(return_value=BlockResult(applied_in_panel=True)),
     ) as block_mock:
         await _callback_block_user(callback, raw_client, zevsgate_client)
 
@@ -152,7 +153,7 @@ async def test_callback_block_user_updates_keyboard_on_success() -> None:
 
     with patch(
         "src.apps.antifraud.controllers.telegram.handlers.block_user",
-        AsyncMock(return_value=True),
+        AsyncMock(return_value=BlockResult(applied_in_panel=True)),
     ):
         await _callback_block_user(callback, raw_client, zevsgate_client)
 
@@ -175,7 +176,7 @@ async def test_callback_block_user_keyboard_update_failure_still_confirms() -> N
 
     with patch(
         "src.apps.antifraud.controllers.telegram.handlers.block_user",
-        AsyncMock(return_value=True),
+        AsyncMock(return_value=BlockResult(applied_in_panel=True)),
     ):
         await _callback_block_user(callback, raw_client, zevsgate_client)
 
@@ -200,7 +201,7 @@ async def test_callback_block_user_accepts_legacy_callback_with_uuid() -> None:
 
     with patch(
         "src.apps.antifraud.controllers.telegram.handlers.block_user",
-        AsyncMock(return_value=True),
+        AsyncMock(return_value=BlockResult(applied_in_panel=True)),
     ) as block_mock:
         await _callback_block_user(callback, raw_client, zevsgate_client)
 
@@ -216,3 +217,30 @@ async def test_callback_noop_answers_toast() -> None:
 
     callback.answer.assert_awaited_once()
     assert "заблокирован" in callback.answer.await_args.args[0].lower()
+
+
+async def test_callback_block_user_defers_drop_until_panel_applies() -> None:
+    """Бэкенд заблокировал, но панель ещё не применила — рвать соединения сейчас
+    бесполезно: пользователь тут же переподключится."""
+    callback = _make_callback("antifraud_block:42")
+    raw_client = MagicMock()
+    raw_client.post = AsyncMock()
+    zevsgate_client = MagicMock()
+
+    with (
+        patch(
+            "src.apps.antifraud.controllers.telegram.handlers.block_user",
+            AsyncMock(return_value=BlockResult(applied_in_panel=False)),
+        ),
+        patch(
+            "src.apps.antifraud.controllers.telegram.handlers.schedule_drop_when_disabled"
+        ) as schedule,
+    ):
+        await _callback_block_user(callback, raw_client, zevsgate_client)
+
+    raw_client.post.assert_not_awaited()
+    schedule.assert_called_once_with(raw_client, 42)
+    assert (
+        callback.answer.await_args.args[0]
+        == "🚫 Заблокирован в боте, в панели применится в течение минуты"
+    )

@@ -1,4 +1,5 @@
 import logging
+from dataclasses import dataclass
 from typing import Any, NewType
 
 import httpx
@@ -57,10 +58,18 @@ async def check_no_active_payment(client: ZevsgateClient, remnawave_id: int) -> 
     return not bool(has_active_subscription)
 
 
-async def block_user(client: ZevsgateClient, remnawave_id: int, reason: str) -> bool:
-    """Блокировка «везде»: бэкенд ZEVSgate отключает пользователя в панели и
-    ставит users.is_blocked (повторная оплата невозможна). Идемпотентно —
-    повторный вызов для уже заблокированного тоже отвечает 200.
+@dataclass(frozen=True)
+class BlockResult:
+    # Блокировка уже в панели. False — бэкенд записал её в базу, а панель
+    # применит синхронизатор, когда ответит: рвать соединения сейчас рано.
+    applied_in_panel: bool
+
+
+async def block_user(client: ZevsgateClient, remnawave_id: int, reason: str) -> BlockResult | None:
+    """Блокировка «везде»: бэкенд ZEVSgate ставит users.is_blocked (повторная
+    оплата невозможна) и отключает пользователя в панели — сразу или чуть позже.
+    Идемпотентно — повторный вызов для уже заблокированного тоже отвечает 200.
+    None — блокировка не удалась.
     """
     try:
         response = await client.post(
@@ -68,10 +77,15 @@ async def block_user(client: ZevsgateClient, remnawave_id: int, reason: str) -> 
         )
     except httpx.HTTPError as e:
         logger.error("Antifraud: block request failed for %s: %s", remnawave_id, e)
-        return False
+        return None
     if response.status_code != 200:
         logger.error(
             "Antifraud: block request for %s returned %d", remnawave_id, response.status_code
         )
-        return False
-    return True
+        return None
+    try:
+        payload: dict[str, Any] = response.json()
+    except ValueError:
+        payload = {}
+    # Бэкенд до panel-sync поля не присылал — там блокировка всегда уже в панели
+    return BlockResult(applied_in_panel=bool(payload.get("applied_in_panel", True)))

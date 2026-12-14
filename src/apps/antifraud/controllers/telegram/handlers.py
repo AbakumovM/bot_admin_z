@@ -12,6 +12,7 @@ from src.apps.antifraud.controllers.scheduler.tasks import (
     _drop_connections,
     _mark_blocked_in_keyboard,
     _run_antifraud_scan,
+    schedule_drop_when_disabled,
 )
 from src.config import Config
 from src.infrastructure.geoip.asn import AsnResolver
@@ -79,10 +80,16 @@ async def callback_block_user(
     reason = f"antifraud: manual block (remnawave_id={remnawave_id})"
 
     blocked = await block_user(zevsgate_client, remnawave_id, reason)
-    if not blocked:
+    if blocked is None:
         await callback.answer("⚠️ Не удалось заблокировать", show_alert=True)
         return
-    await _drop_connections(raw_client, remnawave_id)
+    if blocked.applied_in_panel:
+        await _drop_connections(raw_client, remnawave_id)
+        confirmation = "🚫 Пользователь заблокирован"
+    else:
+        # Панель отключит пользователя чуть позже — тогда и порвём соединения
+        schedule_drop_when_disabled(raw_client, remnawave_id)
+        confirmation = "🚫 Заблокирован в боте, в панели применится в течение минуты"
 
     if isinstance(callback.message, Message) and callback.message.reply_markup is not None:
         try:
@@ -91,4 +98,4 @@ async def callback_block_user(
         except Exception as e:
             logger.warning("Antifraud: failed to update keyboard after block: %s", e)
 
-    await callback.answer("🚫 Пользователь заблокирован")
+    await callback.answer(confirmation)
