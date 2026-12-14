@@ -658,6 +658,46 @@ async def _drop_connections(raw_client: httpx.AsyncClient, remnawave_id: int) ->
         return False
 
 
+# Фоновые задачи отложенного разрыва соединений: ссылка нужна, чтобы задачу не
+# собрал сборщик мусора до завершения.
+_deferred_drops: set[asyncio.Task[bool]] = set()
+
+
+async def drop_connections_when_disabled(
+    raw_client: httpx.AsyncClient,
+    remnawave_id: int,
+    *,
+    attempts: int = 5,
+    delay: float = 60.0,
+) -> bool:
+    """Рвёт соединения, когда панель уже показывает DISABLED: бэкенд ZEVSgate
+    применяет блокировку в панели синхронизатором, иногда с задержкой. Порвать
+    раньше — пользователь тут же переподключится."""
+    for _ in range(attempts):
+        await asyncio.sleep(delay)
+        try:
+            response = await raw_client.get(f"/users/{remnawave_id}")
+            response.raise_for_status()
+            status = response.json()["response"]["status"]
+        except Exception as e:
+            logger.warning("Antifraud: status check failed for %d: %s", remnawave_id, e)
+            continue
+        if status == "DISABLED":
+            return await _drop_connections(raw_client, remnawave_id)
+    logger.error(
+        "Antifraud: %d not DISABLED in panel after %d checks, connections not dropped",
+        remnawave_id,
+        attempts,
+    )
+    return False
+
+
+def schedule_drop_when_disabled(raw_client: httpx.AsyncClient, remnawave_id: int) -> None:
+    task = asyncio.create_task(drop_connections_when_disabled(raw_client, remnawave_id))
+    _deferred_drops.add(task)
+    task.add_done_callback(_deferred_drops.discard)
+
+
 async def _run_antifraud_scan(
     config: Config,
     session_factory: async_sessionmaker,  # type: ignore[type-arg]
@@ -762,8 +802,11 @@ async def _run_antifraud_scan(
                                 continue
                             reason = f"antifraud: auto-block, {f.criteria_matched}/2 критериев"
                             blocked = await block_user(zevsgate_client, f.remnawave_id, reason)
-                            if blocked:
-                                await _drop_connections(raw_client, f.remnawave_id)
+                            if blocked is not None:
+                                if blocked.applied_in_panel:
+                                    await _drop_connections(raw_client, f.remnawave_id)
+                                else:
+                                    schedule_drop_when_disabled(raw_client, f.remnawave_id)
                                 auto_blocked.append(f)
                             else:
                                 logger.error(

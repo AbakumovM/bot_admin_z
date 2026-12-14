@@ -22,6 +22,7 @@ from src.apps.antifraud.controllers.scheduler.tasks import (
     _resolve_asn,
     _resolve_payment_bounded,
     _subnet_prefix,
+    drop_connections_when_disabled,
 )
 from src.apps.antifraud.domain.models import (
     AggregatedIp,
@@ -681,6 +682,52 @@ async def test_drop_connections_false_on_http_error() -> None:
     result = await _drop_connections(raw_client, 42)
 
     assert result is False
+
+
+def _panel_user(status: str) -> MagicMock:
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    response.json = MagicMock(return_value={"response": {"id": 42, "status": status}})
+    return response
+
+
+async def test_drop_when_disabled_waits_for_panel() -> None:
+    """Бэкенд применит блокировку в панели позже — рвём соединения, когда панель
+    уже показывает DISABLED, иначе пользователь сразу переподключится."""
+    raw_client = MagicMock()
+    raw_client.get = AsyncMock(side_effect=[_panel_user("ACTIVE"), _panel_user("DISABLED")])
+    drop = MagicMock()
+    drop.raise_for_status = MagicMock()
+    raw_client.post = AsyncMock(return_value=drop)
+
+    result = await drop_connections_when_disabled(raw_client, 42, attempts=5, delay=0)
+
+    assert result is True
+    assert raw_client.get.await_count == 2
+    raw_client.get.assert_awaited_with("/users/42")
+    raw_client.post.assert_awaited_once()
+
+
+async def test_drop_when_disabled_gives_up() -> None:
+    raw_client = MagicMock()
+    raw_client.get = AsyncMock(return_value=_panel_user("ACTIVE"))
+    raw_client.post = AsyncMock()
+
+    result = await drop_connections_when_disabled(raw_client, 42, attempts=3, delay=0)
+
+    assert result is False
+    assert raw_client.get.await_count == 3
+    raw_client.post.assert_not_awaited()
+
+
+async def test_drop_when_disabled_survives_panel_errors() -> None:
+    raw_client = MagicMock()
+    raw_client.get = AsyncMock(side_effect=[Exception("down"), _panel_user("DISABLED")])
+    drop = MagicMock()
+    drop.raise_for_status = MagicMock()
+    raw_client.post = AsyncMock(return_value=drop)
+
+    assert await drop_connections_when_disabled(raw_client, 42, attempts=5, delay=0) is True
 
 
 # ---- payment status resolution + hard candidate enrichment ----
